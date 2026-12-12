@@ -68,6 +68,7 @@ EXPECTED_ALL_FAILURES = {
     "source_table_has_test": {"raw_orders"},
     "column_is_documented": {
         "fct_missing_column_docs",
+        "mart_without_docs",
         "fct_missing_column_type",
         "stg_sql_column_override",
     },
@@ -86,11 +87,15 @@ def command(args: Sequence[str], *, cwd: Path = PROJECT_DIR, env: dict[str, str]
     return result
 
 
-def dbt(*args: str, project: Path = PROJECT_DIR, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def dbt(*args: str, project: Path = PROJECT_DIR, env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
     effective_env = os.environ.copy()
     effective_env.setdefault("JAFFLE_SHOP_DB_PATH", str(DB_PATH))
     if env is not None:
-        effective_env.update(env)
+        for key, value in env.items():
+            if value is None:
+                effective_env.pop(key, None)
+            else:
+                effective_env[key] = value
     return command(
         [
             "dbt", *args, "--no-manage-state",
@@ -99,6 +104,37 @@ def dbt(*args: str, project: Path = PROJECT_DIR, env: dict[str, str] | None = No
         cwd=project,
         env=effective_env,
     )
+
+
+RESOURCE_PREFIX = re.compile(
+    r"^(?:model|source|snapshot|seed|test|exposure|analysis|metric|semantic_model|saved_query)\."
+)
+
+
+def unwrap_table_rows(output: str) -> list[list[str]]:
+    """Reassemble wrapped rows from dbt check's ASCII output tables."""
+    rows: list[list[str]] = []
+    for line in output.splitlines():
+        if not (line.startswith("│") and line.endswith("│")):
+            continue
+        cells = [cell.strip() for cell in line[1:-1].split("┆")]
+        if cells[0] == "unique_id":
+            continue
+        if RESOURCE_PREFIX.match(cells[0]):
+            rows.append(cells)
+        elif rows and len(cells) == len(rows[-1]):
+            if cells[0]:
+                rows[-1][0] += cells[0]
+            for idx in range(1, len(cells)):
+                if cells[idx]:
+                    rows[-1][idx] = f"{rows[-1][idx]} {cells[idx]}".strip()
+    return rows
+
+
+def normalized_output(output: str) -> str:
+    """Return raw output plus unwrapped table rows so 80-col wrapping never breaks matching."""
+    unwrapped = "\n".join(" | ".join(row) for row in unwrap_table_rows(output))
+    return f"{output}\n{unwrapped}"
 
 
 def assert_case(case: CheckCase) -> None:
@@ -111,7 +147,7 @@ def assert_case(case: CheckCase) -> None:
             f"{case.check} --select {selector}: expected "
             f"{'pass' if case.passes else 'failure'}, got exit {result.returncode}\n{result.stdout}"
         )
-    if not case.passes and case.resource not in result.stdout:
+    if not case.passes and case.resource not in normalized_output(result.stdout):
         raise AssertionError(f"Expected {case.resource} in focused result:\n{result.stdout}")
 
 
@@ -143,14 +179,15 @@ def assert_full_suite() -> None:
             f"Expected exactly these check violation counts: {expected_counts}; "
             f"got {reported_counts}:\n{result.stdout}"
         )
+    output = normalized_output(result.stdout)
     for check_name, resources in EXPECTED_ALL_FAILURES.items():
-        if check_name not in result.stdout:
+        if check_name not in output:
             raise AssertionError(f"Full check output omitted {check_name}:\n{result.stdout}")
         for resource in resources:
-            if resource not in result.stdout:
+            if resource not in output:
                 raise AssertionError(f"Full check output omitted {check_name} resource {resource}:\n{result.stdout}")
     for resource in {"raw_orders", "dim_missing_grain_not_null", "mart_without_docs"}:
-        if resource not in result.stdout:
+        if resource not in output:
             raise AssertionError(f"Full check output omitted expected failing resource {resource}:\n{result.stdout}")
 
 
@@ -181,6 +218,21 @@ def invalid_settings_cases() -> None:
             "wrong_boolean_argument", "column_is_documented",
             '"checks.column_is_documented": {"require_data_type": "false"}',
             "require_data_type must be a boolean",
+        ),
+        (
+            "wrong_integer_argument_string", "model_has_static_analysis",
+            '"checks.model_has_static_analysis": {"when_downstream_models_exceed": "2"}',
+            "when_downstream_models_exceed must be an integer",
+        ),
+        (
+            "wrong_integer_argument_float", "model_has_static_analysis",
+            '"checks.model_has_static_analysis": {"when_downstream_models_exceed": 1.5}',
+            "when_downstream_models_exceed must be an integer",
+        ),
+        (
+            "negative_integer_argument", "model_has_static_analysis",
+            '"checks.model_has_static_analysis": {"when_downstream_models_exceed": -1}',
+            "when_downstream_models_exceed must be >= 0",
         ),
     ]
     with tempfile.TemporaryDirectory(prefix="dbt-checks-invalid-") as temporary:
@@ -228,7 +280,7 @@ def invalid_settings_cases() -> None:
                 "check", check_name, "--select", "invalid_case",
                 project=project, env=local_env,
             )
-            if check.returncode != 1 or expected not in check.stdout:
+            if check.returncode != 1 or expected not in normalized_output(check.stdout):
                 raise AssertionError(f"{case_name}: expected {expected!r}, got {check.returncode}:\n{check.stdout}")
 
         empty_pattern = root / "empty_pattern"
@@ -376,9 +428,172 @@ def assert_override_removals() -> None:
             if deps.returncode != 0:
                 raise AssertionError(f"dbt deps failed for override case {name}:\n{deps.stdout}")
             result = dbt("check", check_name, "--select", resource, project=project, env=env)
-            if result.returncode == 0 or resource not in result.stdout or expected not in result.stdout:
+            output = normalized_output(result.stdout)
+            if result.returncode == 0 or resource not in output or expected not in output:
                 raise AssertionError(
                     f"Removing {name} should expose inherited failure {expected!r}:\n{result.stdout}"
+                )
+
+
+def assert_static_analysis_cases() -> None:
+    """Exercise model_has_static_analysis DAG counting and CLI/env skip behavior."""
+    with tempfile.TemporaryDirectory(prefix="dbt-checks-static-analysis-") as temporary:
+        root = Path(temporary)
+        project = root / "sa_project"
+        models = project / "models"
+        models.mkdir(parents=True)
+        (project / "dbt_project.yml").write_text(
+            "name: sa_project\n"
+            "version: '1.0'\n"
+            "config-version: 2\n"
+            "profile: jaffle_shop\n"
+            "model-paths: ['models']\n"
+            "check-paths: ['checks']\n"
+            "info_schema:\n"
+            "  version: 1\n"
+            "models:\n"
+            "  sa_project:\n"
+            "    +meta:\n"
+            "      'checks.model_has_static_analysis':\n"
+            "        when_downstream_models_exceed: 2\n",
+            encoding="utf-8",
+        )
+        (project / "packages.yml").write_text(
+            f"packages:\n  - local: {REPO_DIR.as_posix()}\n", encoding="utf-8"
+        )
+        (models / "_models.yml").write_text(
+            "version: 2\n"
+            "models:\n"
+            "  - name: sa_off_at_limit\n"
+            "    columns:\n"
+            "      - name: id\n"
+            "        data_tests: [not_null]\n"
+            "  - name: sa_off_leaf\n"
+            "    config:\n"
+            "      static_analysis: off\n"
+            "      meta:\n"
+            "        'checks.model_has_static_analysis': true\n"
+            "  - name: sa_off_default_fail\n"
+            "    config:\n"
+            "      static_analysis: off\n"
+            "      meta:\n"
+            "        'checks.model_has_static_analysis': true\n"
+            "  - name: sa_off_exempt\n"
+            "    config:\n"
+            "      static_analysis: off\n"
+            "      meta:\n"
+            "        'checks.model_has_static_analysis': false\n"
+            "  - name: sa_bad_config\n"
+            "    config:\n"
+            "      meta:\n"
+            "        'checks.model_has_static_analysis':\n"
+            "          when_downstream_models_exceed: -1\n",
+            encoding="utf-8",
+        )
+        model_files = {
+            "sa_off_over_limit.sql": "{{ config(static_analysis='off') }}\nselect 1 as id\n",
+            "sa_off_at_limit.sql": "{{ config(static_analysis='off') }}\nselect 1 as id\n",
+            "sa_off_leaf.sql": "select 1 as id\n",
+            "sa_off_default_fail.sql": "select 1 as id\n",
+            "sa_off_exempt.sql": "select 1 as id\n",
+            "sa_strict_many.sql": "{{ config(static_analysis='strict') }}\nselect 1 as id\n",
+            "sa_baseline_many.sql": "{{ config(static_analysis='baseline') }}\nselect 1 as id\n",
+            "sa_bad_config.sql": "select 1 as id\n",
+            "sa_child_a.sql": (
+                "select a.id from {{ ref('sa_off_over_limit') }} as a\n"
+                "inner join {{ ref('sa_off_exempt') }} as b on a.id = b.id\n"
+                "inner join {{ ref('sa_strict_many') }} as c on a.id = c.id\n"
+                "inner join {{ ref('sa_baseline_many') }} as d on a.id = d.id\n"
+            ),
+            "sa_child_b.sql": (
+                "select a.id from {{ ref('sa_off_over_limit') }} as a\n"
+                "inner join {{ ref('sa_off_exempt') }} as b on a.id = b.id\n"
+                "inner join {{ ref('sa_strict_many') }} as c on a.id = c.id\n"
+                "inner join {{ ref('sa_baseline_many') }} as d on a.id = d.id\n"
+            ),
+            "sa_grandchild.sql": (
+                "select a.id from {{ ref('sa_child_a') }} as a\n"
+                "inner join {{ ref('sa_child_b') }} as b on a.id = b.id\n"
+            ),
+            "sa_mid.sql": "select id from {{ ref('sa_off_at_limit') }}\n",
+            "sa_leaf.sql": "select id from {{ ref('sa_mid') }}\n",
+            "sa_default_child.sql": "select id from {{ ref('sa_off_default_fail') }}\n",
+        }
+        for filename, content in model_files.items():
+            (models / filename).write_text(content, encoding="utf-8")
+
+        base_env: dict[str, str | None] = {
+            "JAFFLE_SHOP_DB_PATH": str(root / "sa_project.duckdb"),
+        }
+        deps = dbt("deps", project=project, env=base_env)
+        if deps.returncode != 0:
+            raise AssertionError(f"dbt deps failed for static_analysis fixture:\n{deps.stdout}")
+
+        invocations: list[tuple[str, list[str], dict[str, str | None], set[str], list[str]]] = [
+            (
+                "default",
+                [],
+                {"DBT_STATIC_ANALYSIS": None},
+                {"sa_off_over_limit", "sa_off_default_fail", "sa_bad_config"},
+                [
+                    "static_analysis is off with 3 downstream models; required when downstream models exceed 2",
+                    "static_analysis is off with 1 downstream model; required when downstream models exceed 0",
+                    "when_downstream_models_exceed must be >= 0",
+                ],
+            ),
+            (
+                "--static-analysis off",
+                ["--static-analysis", "off"],
+                {"DBT_STATIC_ANALYSIS": "strict"},
+                {"sa_bad_config"},
+                ["when_downstream_models_exceed must be >= 0"],
+            ),
+            (
+                "--static-analysis=off",
+                ["--static-analysis=off"],
+                {"DBT_STATIC_ANALYSIS": "strict"},
+                {"sa_bad_config"},
+                ["when_downstream_models_exceed must be >= 0"],
+            ),
+            (
+                "DBT_STATIC_ANALYSIS=off",
+                [],
+                {"DBT_STATIC_ANALYSIS": "off"},
+                {"sa_bad_config"},
+                ["when_downstream_models_exceed must be >= 0"],
+            ),
+            (
+                "DBT_STATIC_ANALYSIS=off overridden by --static-analysis strict",
+                ["--static-analysis", "strict"],
+                {"DBT_STATIC_ANALYSIS": "off"},
+                {"sa_off_over_limit", "sa_off_default_fail", "sa_bad_config"},
+                ["static_analysis is off with 3 downstream models; required when downstream models exceed 2"],
+            ),
+            (
+                "--static-analysis off passes cleanly when configs are valid",
+                ["--static-analysis", "off", "--exclude", "sa_bad_config"],
+                {"DBT_STATIC_ANALYSIS": None},
+                set(),
+                [],
+            ),
+        ]
+
+        for label, extra_args, env_overrides, expected_models, required_issues in invocations:
+            result = dbt(
+                "check", "model_has_static_analysis", *extra_args,
+                project=project, env={**base_env, **env_overrides},
+            )
+            want_exit = 1 if expected_models else 0
+            rows = unwrap_table_rows(result.stdout)
+            got_models = {row[0].split(".")[-1] for row in rows}
+            issues = [row[1] for row in rows if len(row) > 1]
+            missing = [text for text in required_issues if not any(text in issue for issue in issues)]
+            if result.returncode != want_exit or got_models != expected_models or missing:
+                raise AssertionError(
+                    f"model_has_static_analysis ({label}): expected exit {want_exit} "
+                    f"models {sorted(expected_models)} issues {required_issues}, "
+                    f"got exit {result.returncode} models {sorted(got_models)} "
+                    f"issues {issues} (missing: {missing})\n{result.stdout}"
                 )
 
 
@@ -415,6 +630,9 @@ def main() -> int:
 
     invalid_settings_cases()
     print("PASS invalid types, unknown options, empty arguments, absent settings, and malformed regex")
+
+    assert_static_analysis_cases()
+    print("PASS model_has_static_analysis DAG counting, thresholds, and --static-analysis off skipping")
     return 0
 
 
