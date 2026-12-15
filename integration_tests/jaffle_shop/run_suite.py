@@ -90,6 +90,7 @@ def command(args: Sequence[str], *, cwd: Path = PROJECT_DIR, env: dict[str, str]
 def dbt(*args: str, project: Path = PROJECT_DIR, env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
     effective_env = os.environ.copy()
     effective_env.setdefault("JAFFLE_SHOP_DB_PATH", str(DB_PATH))
+    effective_env["DBT_STATIC_ANALYSIS"] = "strict"
     if env is not None:
         for key, value in env.items():
             if value is None:

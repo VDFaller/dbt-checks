@@ -14,4 +14,6 @@ jobs:
       - name: Install dbt v2
         run: curl -fsSL https://public.cdn.getdbt.com/fs/install/install.sh | sh -s -- --update
       - name: Run Jaffle Shop integration suite
+        env:
+          DBT_STATIC_ANALYSIS: strict
         run: uv run integration_tests/jaffle_shop/run_suite.py
