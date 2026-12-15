@@ -44,3 +44,13 @@ checks:
       regex pattern. Enable it with the literal meta key
       checks.model_name_matches_pattern. The default pattern permits lowercase
       snake_case names; an object can set a different pattern.
+
+  - name: model_has_static_analysis
+    description: |
+      Fails if an opted-in model has static_analysis set to off and has more
+      than `when_downstream_models_exceed` transitive downstream models
+      (default: 0, meaning any downstream model fails while leaf models pass).
+      Skips evaluation when the invocation itself turns static analysis off via
+      `--static-analysis off` or `DBT_STATIC_ANALYSIS=off`, since dbt resolves
+      unconfigured models to `off` in that mode. Enable it with the meta key
+      checks.model_has_static_analysis.

@@ -14,7 +14,9 @@ models and sources:
   with matching not-null tests;
 - every column on an opted-in model has a description and declared data type
   with `column_is_documented` (data type can be optional per model);
-- opted-in models have an enforced contract with `model_has_contract`; and
+- opted-in models have an enforced contract with `model_has_contract`;
+- opted-in models with `static_analysis: off` stay within a downstream model
+  limit with `model_has_static_analysis`; and
 - opted-in model names fully match a configurable regex pattern.
 
 Put each check directly under `+meta` as a separate, quoted `checks.*` key.
@@ -112,9 +114,10 @@ checks:
 ```
 
 The same pattern applies to `column_is_documented`, `model_has_contract`,
-`model_has_grain_test`, `model_name_matches_pattern`,
-`model_has_description`, `model_has_properties_file`,
-`source_table_has_description`, and `source_table_has_test`. To disable every
+`model_has_grain_test`, `model_has_static_analysis`,
+`model_name_matches_pattern`, `model_has_description`,
+`model_has_properties_file`, `source_table_has_description`, and
+`source_table_has_test`. To disable every
 check from this package:
 
 ```yaml
@@ -151,7 +154,8 @@ with configured_models as (
 
 The result has `unique_id`, `settings`, `config_error`, and a typed SQL column
 for each argument. A nonempty string default yields a string, a boolean default
-yields a boolean, and a nonempty list of nonempty strings yields a string array.
+yields a boolean, an integer default yields a bigint, and a nonempty list of
+nonempty strings yields a string array.
 Defaults are used only when an argument is absent. Unsupported or empty
 defaults fail at compile time.
 Invalid configured argument types, empty values, and unknown option names set
@@ -188,6 +192,27 @@ models:
 
 The check reports non-string or empty patterns as configuration errors. An
 invalid regex causes `dbt check` to fail with the database's regex error.
+
+## Static analysis
+
+`model_has_static_analysis` fails when an opted-in model has `static_analysis`
+set to `off` and its enabled transitive downstream models exceed
+`when_downstream_models_exceed` (default `0`, so any downstream model fails
+while leaf models pass).
+
+```yaml
+models:
+  your_project:
+    +meta:
+      "checks.model_has_static_analysis":
+        when_downstream_models_exceed: 5
+```
+
+Because dbt's Information Schema exposes only the resolved `static_analysis`
+value, running dbt with `--static-analysis off` or `DBT_STATIC_ANALYSIS=off`
+resolves every unconfigured model to `off`. The check detects invocation-level
+`--static-analysis off` / `DBT_STATIC_ANALYSIS=off` and skips evaluating the
+rule during those runs (while still reporting invalid check configuration).
 
 ## Integration project
 

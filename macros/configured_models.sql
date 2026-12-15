@@ -9,6 +9,8 @@
                 {% endif %}
             {% elif default is boolean %}
                 {# Boolean arguments are valid for options such as required fields. #}
+            {% elif default is number %}
+                {# Integer arguments are valid for numeric threshold options. #}
             {% elif default is sequence and default is not mapping %}
                 {% if default | length == 0 %}
                     {{ exceptions.raise_compiler_error(
@@ -25,7 +27,7 @@
             {% else %}
                 {{ exceptions.raise_compiler_error(
                     'unsupported default for check argument ' ~ arg_name
-                    ~ ': expected a boolean, nonempty string, or list of nonempty strings'
+                    ~ ': expected a boolean, integer, nonempty string, or list of nonempty strings'
                 ) }}
             {% endif %}
         {% endfor %}
@@ -50,6 +52,14 @@
                             then try_cast(
                                 json_extract_string({{ arg_name }}_json, '$')
                                 as boolean
+                            )
+                    end as {{ arg_name }},
+                {% elif default is number %}
+                    case
+                        when json_type({{ arg_name }}_json) in ('BIGINT', 'UBIGINT')
+                            then try_cast(
+                                json_extract_string({{ arg_name }}_json, '$')
+                                as bigint
                             )
                     end as {{ arg_name }},
                 {% else %}
@@ -84,6 +94,9 @@
                     {% elif default is boolean %}
                         when json_type({{ arg_name }}_json) <> 'BOOLEAN'
                             then '{{ arg_name }} must be a boolean'
+                    {% elif default is number %}
+                        when json_type({{ arg_name }}_json) not in ('BIGINT', 'UBIGINT')
+                            then '{{ arg_name }} must be an integer'
                     {% else %}
                         when json_type({{ arg_name }}_json) <> 'ARRAY'
                             or json_array_length({{ arg_name }}_json) = 0
